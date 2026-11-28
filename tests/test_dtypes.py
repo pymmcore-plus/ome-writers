@@ -162,6 +162,8 @@ def test_ome_zarr_rejects_dtype(tmp_path: Path, dtype: str) -> None:
 
 
 def test_ome_tiff_rejects_dtype_left_by_failed_assignment(tmp_path: Path) -> None:
+    if "tifffile" not in _stream.AVAILABLE_BACKENDS:
+        pytest.skip("tifffile not installed")
     settings = _settings(tmp_path / "out.ome.tiff", "uint16")
     # pydantic keeps the rejected value on the model
     with pytest.raises(ValueError, match="not supported for OME-TIFF"):
