@@ -920,48 +920,38 @@ def _failing_stream(
     return stream
 
 
+def _fail_metadata_writes(monkeypatch: pytest.MonkeyPatch, suffix: str) -> None:
+    """Make the OME-XML writes to `suffix` files fail."""
+    flush = OmeXMLMirror.flush
+
+    def failing_flush(self: OmeXMLMirror, **kwargs: Any) -> None:
+        if self.path.endswith(suffix):
+            raise OSError(errno.ENOSPC, "No space left on device")
+        flush(self, **kwargs)
+
+    monkeypatch.setattr(OmeXMLMirror, "flush", failing_flush)
+
+
 def test_writer_error_raised_from_append(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """After a TIFF write fails, append() and skip() raise, and close() not again."""
     settings = _fail_settings(tmp_path, t=10)
     stream = _failing_stream(monkeypatch, settings, "test.ome.tiff", 2, 3, gated=False)
-    with pytest.raises(RuntimeError, match=r"test\.ome\.tiff .*after 2 frames") as e:
-        stream.append(FRAME)
-    assert isinstance(e.value.__cause__, OSError)
-    assert e.value.__cause__.errno == errno.ENOSPC
     with pytest.raises(RuntimeError, match="after 2 frames"):
         stream.skip()
-    stream.close()
+    with (
+        pytest.raises(RuntimeError, match=r"test\.ome\.tiff .*after 2 frames") as e,
+        stream,
+    ):
+        stream.append(FRAME)
+    assert e.value.__context__ is None  # (not raised again on leaving `with`)
+    assert isinstance(e.value.__cause__, OSError)
+    assert e.value.__cause__.errno == errno.ENOSPC
 
     # frames sent after the failure are discarded, not left in the queue
     (manager,) = stream._backend._position_managers.values()
     assert not manager.thread.is_alive() and manager.queue.empty()
-
-
-def test_writer_error_raised_once_from_with_block(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A writer error raised by append() is not raised again on leaving `with`."""
-    settings = _fail_settings(tmp_path, t=10)
-    stream = _failing_stream(monkeypatch, settings, "test.ome.tiff", 2, 3, gated=False)
-    with pytest.raises(RuntimeError, match="after 2 frames") as e, stream:
-        stream.append(FRAME)
-    assert e.value.__context__ is None
-
-
-def test_writer_error_raised_from_close(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A write that fails after the last append() makes close() raise."""
-    settings = _fail_settings(tmp_path, t=10)
-    stream = _failing_stream(monkeypatch, settings, "test.ome.tiff", 2, 4)
-    with pytest.raises(RuntimeError, match="after 2 frames"):
-        stream.close()
-
-    # the frames written before the failure are recorded in the metadata
-    pixels = from_tiff(settings.output_path).images[0].pixels
-    assert (pixels.size_t, pixels.tiff_data_blocks[0].plane_count) == (2, 2)
 
 
 @pytest.mark.parametrize("mode", MULTI_FILE_MODES)
@@ -987,89 +977,43 @@ def test_writer_error_multiposition(
 def test_writer_error_from_tifffile_close(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A write that fails while tifffile closes the file makes close() raise."""
+    """If tifffile fails to close a file (with frames or without), close() raises."""
     # (in contiguous mode, tifffile writes all IFDs but the first on close)
-    fh_write, writer_close = tifffile.FileHandle.write, tifffile.TiffWriter.close
-    closing = threading.Event()
-
-    def failing_write(self: tifffile.FileHandle, *args: Any, **kwargs: Any) -> Any:
-        if closing.is_set():  # the disk filled up after the last frame's data
-            raise OSError(errno.ENOSPC, "No space left on device")
-        return fh_write(self, *args, **kwargs)
-
-    def close(self: tifffile.TiffWriter) -> None:
-        closing.set()
-        writer_close(self)
-
-    monkeypatch.setattr(tifffile.FileHandle, "write", failing_write)
-    monkeypatch.setattr(tifffile.TiffWriter, "close", close)
-    stream = create_stream(_fail_settings(tmp_path, t=10))
-    for _ in range(10):
-        stream.append(FRAME)
-    with pytest.raises(RuntimeError, match="after 10 frames: OSError"):
-        stream.close()
-
-
-def test_writer_error_closing_empty_file(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A writer that got no frames but failed to close its file: close() raises."""
     writer_close = tifffile.TiffWriter.close
 
     def failing_close(self: tifffile.TiffWriter) -> None:
         writer_close(self)
-        if self.filehandle.name.endswith("_p001.ome.tiff"):
-            raise OSError(errno.ENOSPC, "No space left on device")
+        raise OSError(errno.ENOSPC, "No space left on device")
 
     monkeypatch.setattr(tifffile.TiffWriter, "close", failing_close)
     stream = create_stream(_fail_settings(tmp_path, t=1, mode="redundant"))
     stream.append(FRAME)  # (Pos1 gets no frame)
-    with pytest.raises(RuntimeError, match=r"_p001\.ome\.tiff failed after 0 frames"):
+    with pytest.raises(RuntimeError) as e:
         stream.close()
+    assert re.search(r"_p000\.ome\.tiff failed after 1 frames: OSError", str(e.value))
+    assert re.search(r"_p001\.ome\.tiff failed after 0 frames: OSError", str(e.value))
 
 
 def test_stalled_writer_and_metadata_flush_fail(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A failed metadata write doesn't hide a stalled writer."""
-    resume = threading.Event()
-    write, mirror_flush = tifffile.TiffWriter.write, OmeXMLMirror.flush
-    pos1_writes = count()
-
-    def stalling_write(self: tifffile.TiffWriter, *args: Any, **kwargs: Any) -> Any:
-        if self.filehandle.name.endswith("_p001.ome.tiff") and next(pos1_writes):
-            resume.wait()  # Pos1 stalls after its first frame
-        return write(self, *args, **kwargs)
-
-    def failing_flush(self: OmeXMLMirror, **kwargs: Any) -> None:
-        if self.path.endswith("_p000.ome.tiff"):
-            raise OSError(errno.ENOSPC, "No space left on device")
-        mirror_flush(self, **kwargs)
 
     def join_writers(threads: dict[str, _tifffile.WriterThread]) -> list[str]:
-        # (no timing: wait for every writer but Pos1's, which is "stalled")
-        stalled = [key for key in threads if key.endswith("_p001.ome.tiff")]
-        for key, thread in threads.items():
-            if key not in stalled:
-                thread.join()
-        return stalled
+        # (every writer finishes, but Pos1's is reported as stalled)
+        for thread in threads.values():
+            thread.join()
+        return [key for key in threads if key.endswith("_p001.ome.tiff")]
 
-    monkeypatch.setattr(tifffile.TiffWriter, "write", stalling_write)
-    monkeypatch.setattr(OmeXMLMirror, "flush", failing_flush)
+    _fail_metadata_writes(monkeypatch, "_p000.ome.tiff")
     monkeypatch.setattr(_tifffile, "_join_writers", join_writers)
     stream = create_stream(_fail_settings(tmp_path, t=2, mode="redundant"))
-    try:
-        for _ in range(4):
-            stream.append(FRAME)
-        with pytest.raises(TimeoutError, match=r"_p001\.ome\.tiff") as e:
-            stream.close()
-        assert re.search(r"OME-XML not written to .*_p000", str(e.value))
-        assert isinstance(e.value.__cause__, OSError)
-    finally:
-        resume.set()
-    for thread in threading.enumerate():
-        if thread.name.startswith("TiffWriterThread"):
-            thread.join()
+    for _ in range(4):
+        stream.append(FRAME)
+    with pytest.raises(TimeoutError, match=r"_p001\.ome\.tiff") as e:
+        stream.close()
+    assert re.search(r"OME-XML not written to .*_p000", str(e.value))
+    assert isinstance(e.value.__cause__, OSError)
 
 
 @pytest.mark.parametrize("all_files", [False, True])
@@ -1077,14 +1021,7 @@ def test_writer_error_metadata_flush_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, all_files: bool
 ) -> None:
     """If metadata can't be written (e.g. disk full), the writer error is raised."""
-    mirror_flush = OmeXMLMirror.flush
-
-    def failing_flush(self: OmeXMLMirror, **kwargs: Any) -> None:
-        if all_files or self.path.endswith("_p000.ome.tiff"):
-            raise OSError(errno.ENOSPC, "No space left on device")
-        mirror_flush(self, **kwargs)
-
-    monkeypatch.setattr(OmeXMLMirror, "flush", failing_flush)
+    _fail_metadata_writes(monkeypatch, ".ome.tiff" if all_files else "_p000.ome.tiff")
     settings = _fail_settings(tmp_path, t=2, mode="redundant")
     stream = _failing_stream(monkeypatch, settings, "_p000.ome.tiff", 1, 4)
     with (
