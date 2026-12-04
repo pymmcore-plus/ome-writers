@@ -77,6 +77,7 @@ class OMEStream:
         "_frames_written",
         "_iterator",
         "_metadata_frame",
+        "_pending",
         "_router",
         "_settings",
         "_state",
@@ -105,6 +106,10 @@ class OMEStream:
         self._current_frame: tuple[int, tuple[int, ...]] = (0, ())
         self._metadata_frame = 0
 
+        # Frames appended (or skipped) by `index`, ahead of their turn in acquisition
+        # order: frame number -> (frame, frame_metadata), or None for a skipped frame.
+        self._pending: dict[int, tuple[np.ndarray, dict | None] | None] = {}
+
         # Lazy coordinate tracking - only created when first event handler registered
         self._coord_tracker: CoordTracker | None = None
         self._event_handlers: dict[EventName, list[Callable[[CoordUpdate], None]]] = {}
@@ -118,8 +123,14 @@ class OMEStream:
             self, _finalize_backend, backend, self._state
         )
 
-    def append(self, frame: np.ndarray, *, frame_metadata: dict | None = None) -> None:
-        """Write the next frame in acquisition order.
+    def append(
+        self,
+        frame: np.ndarray,
+        *,
+        frame_metadata: dict | None = None,
+        index: Mapping[str, int] | None = None,
+    ) -> None:
+        """Write the next frame in acquisition order, or the frame at `index`.
 
         Parameters
         ----------
@@ -141,12 +152,25 @@ class OMEStream:
             can find this data in the structured annotations of the OME-XML.  For
             OME-Zarr, this data will be stored in the `"attributes.ome_writers"` key in
             the zarr.json document in the multiscales group of each position.
+        index : Mapping[str, int], optional
+            (Keyword only). Where to write the frame, as its index along each
+            non-frame dimension, keyed by dimension name (including the position
+            dimension; dimensions of size 1 may be omitted). Frames may then arrive
+            in any order: a frame is held until every frame before it in acquisition
+            order has been appended or skipped, then written. Frames still held at
+            `close()` are written then, leaving the frames never appended empty. While
+            frames are held, appending or skipping without an `index` is an error.
 
         Raises
         ------
         IndexError
             If attempting to append more frames than expected based on dimensions
-            (for finite dimensions only). Unlimited dimensions never raise this error.
+            (for finite dimensions only), or if `index` is out of bounds. Unlimited
+            dimensions never raise this error.
+        ValueError
+            If `index` names an unknown dimension, omits one, or addresses a frame
+            already appended or skipped; or if a frame with an `index` is not a whole
+            frame.
         RuntimeError
             (TIFF only) If a background writer failed to write an earlier frame (e.g.
             the disk is full), with the original error as its `__cause__`. The error
@@ -160,6 +184,18 @@ class OMEStream:
         buffer starts in; it is discarded with a warning if that frame already has
         metadata.
         """
+        if index is not None:
+            if self._frame_nbytes and frame.nbytes != self._frame_nbytes:
+                raise ValueError(
+                    "A frame appended with an `index` must be a whole frame."
+                )
+            self._hold(self._router.linear_index(index), (frame, frame_metadata))
+            return
+        self._check_nothing_pending("append")
+        self._append_next(frame, frame_metadata)
+
+    def _append_next(self, frame: np.ndarray, frame_metadata: dict | None) -> None:
+        """Write the next frame in acquisition order (see `append`)."""
         if self._frame_nbytes and (
             self._frame_offset or frame.nbytes != self._frame_nbytes
         ):
@@ -178,8 +214,14 @@ class OMEStream:
             if update := self._coord_tracker.update():
                 self._emit_coord_events(update)
 
-    def skip(self, *, frames: int = 1) -> None:
-        """Skip N frames in acquisition order without writing data.
+    def skip(
+        self,
+        *,
+        frames: int = 1,
+        index: Mapping[str, int] | None = None,
+        ignore_written: bool = False,
+    ) -> None:
+        """Skip N frames in acquisition order, or the frame at `index`, without writing.
 
         This method advances the stream's position by the specified number of frames
         without writing any actual data. The behavior depends on the backend:
@@ -196,6 +238,15 @@ class OMEStream:
         ----------
         frames : int, optional
             (Keyword only). Number of frames to skip, by default 1. Must be positive.
+            Must be 1 if `index` is given.
+        index : Mapping[str, int], optional
+            (Keyword only). The frame to skip, addressed as in `append`. Skipping a
+            frame by index lets frames held after it be written without waiting for
+            `close()`.
+        ignore_written : bool, optional
+            (Keyword only). With `index`: if that frame was already appended or
+            skipped, do nothing instead of raising. Lets a caller skip "whatever of
+            these frames did not arrive" without tracking which did.
 
         Raises
         ------
@@ -226,7 +277,21 @@ class OMEStream:
         """
         if frames <= 0:
             raise ValueError(f"frames must be positive, got {frames}")
+        if index is not None:
+            if frames != 1:
+                raise ValueError("Only one frame can be skipped by `index`.")
+            frame_number = self._router.linear_index(index)
+            if ignore_written and (
+                frame_number < self._frames_written or frame_number in self._pending
+            ):
+                return
+            self._hold(frame_number, None)
+            return
+        self._check_nothing_pending("skip")
+        self._skip_next(frames)
 
+    def _skip_next(self, frames: int) -> None:
+        """Skip the next `frames` frames in acquisition order (see `skip`)."""
         if self._frame_offset:  # mid-frame: zero-fill the rest, as the first skip
             pos_idx, idx = self._current_frame
             fill = np.zeros(self._frame_nbytes - self._frame_offset, dtype=np.uint8)
@@ -329,6 +394,8 @@ class OMEStream:
             raised by `append()` or `skip()`.
         """
         try:
+            if self._pending and not self.closed:
+                self._flush_held()
             # Detach returns the callback args if finalizer was still alive, else None
             if self._finalizer.detach():
                 self._backend.finalize()
@@ -490,6 +557,41 @@ class OMEStream:
             self._frame_offset = (self._frame_offset + chunk.size) % frame_nbytes
             start = stop
         self._state["has_appended"] = True
+
+    def _hold(
+        self, frame_number: int, item: tuple[np.ndarray, dict | None] | None
+    ) -> None:
+        """Hold a frame (or a skip, if `item` is None) until its turn comes.
+
+        Then write it, and every held frame that follows it without a gap.
+        """
+        if frame_number < self._frames_written or frame_number in self._pending:
+            raise ValueError(f"Frame {frame_number} was already appended or skipped.")
+        if self._frame_offset:
+            raise RuntimeError("Cannot append by `index` in the middle of a frame.")
+        self._pending[frame_number] = item
+        while self._frames_written in self._pending:
+            if (held := self._pending.pop(self._frames_written)) is None:
+                self._skip_next(1)
+            else:
+                self._append_next(*held)
+
+    def _flush_held(self) -> None:
+        """Write every held frame, skipping the frames that never arrived."""
+        for frame_number in sorted(self._pending):
+            if gap := frame_number - self._frames_written:
+                self._skip_next(gap)
+            if (held := self._pending.pop(frame_number)) is None:
+                self._skip_next(1)
+            else:
+                self._append_next(*held)
+
+    def _check_nothing_pending(self, operation: str) -> None:
+        if self._pending:
+            raise RuntimeError(
+                f"Cannot {operation} without an `index` while frames appended by "
+                f"`index` are waiting for earlier frames ({len(self._pending)} held)."
+            )
 
     def _handle_stop_iteration(self, operation: str, frame_count: int = 1) -> NoReturn:
         """Convert StopIteration to ValueError with helpful message."""

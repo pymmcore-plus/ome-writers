@@ -8,7 +8,7 @@ from typing_extensions import deprecated
 from ome_writers._schema import Channel, Dimension, Plate, Position, StandardAxis
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
     from typing import TypeAlias, TypedDict
 
     import useq
@@ -386,6 +386,58 @@ def _build_positions(seq: useq.MDASequence) -> list[Position]:
     if seq.z_plan is not None and not seq.z_plan.is_relative:
         positions = [p.model_copy(update={"z_coord": None}) for p in positions]
     return positions
+
+
+def useq_frame_index(
+    seq: useq.MDASequence,
+) -> Callable[[Mapping[str, int]], dict[str, int]]:
+    """Return a function mapping a useq event index to an `OMEStream` index.
+
+    The returned function takes the `index` of an event of `seq` (keys like `"t"`,
+    `"p"`, `"g"`, `"c"`, `"z"`) and returns the index of that frame in the stream
+    created from `useq_to_acquisition_settings(seq)`, for `OMEStream.append(...,
+    index=...)` and `OMEStream.skip(index=...)`: the same `t`/`c`/`z` indices, with
+    the stage position (`"p"`) and grid position (`"g"`) combined into the single
+    position index ome-writers numbers positions by.
+    """
+    from useq import Axis, WellPlatePlan
+
+    stage_positions = seq.stage_positions
+    num_pos = len(stage_positions)
+    grid_size = len(list(seq.grid_plan)) if seq.grid_plan is not None else 0
+    grid_first = (
+        grid_size
+        and Axis.GRID in seq.axis_order
+        and Axis.POSITION in seq.axis_order
+        and seq.axis_order.index(Axis.GRID) < seq.axis_order.index(Axis.POSITION)
+    )
+    # Position-first: each stage position's FOVs are numbered consecutively, and a
+    # position's own sub-sequence grid takes precedence over the global grid.
+    offsets: list[int] = []
+    if num_pos and not isinstance(stage_positions, WellPlatePlan) and not grid_first:
+        total = 0
+        for pos in stage_positions:
+            offsets.append(total)
+            if pos.sequence is not None and pos.sequence.grid_plan is not None:
+                total += len(list(pos.sequence.grid_plan))
+            else:
+                total += grid_size or 1
+
+    def frame_index(event_index: Mapping[str, int]) -> dict[str, int]:
+        out = {k: int(v) for k, v in event_index.items() if k not in ("p", "g")}
+        if "p" in event_index or "g" in event_index:
+            p, g = int(event_index.get("p", 0)), int(event_index.get("g", 0))
+            if isinstance(stage_positions, WellPlatePlan):
+                out["p"] = p
+            elif not num_pos:
+                out["p"] = g
+            elif grid_first:
+                out["p"] = g * num_pos + p
+            else:
+                out["p"] = offsets[p] + g
+        return out
+
+    return frame_index
 
 
 def _build_well_plate_positions(plate_plan: useq.WellPlatePlan) -> list[Position]:
