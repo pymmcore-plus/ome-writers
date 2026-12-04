@@ -96,7 +96,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterator, Mapping
 
     from ome_writers._schema import AcquisitionSettings
 
@@ -133,6 +133,7 @@ class FrameRouter:
     def __init__(self, settings: AcquisitionSettings) -> None:
         self._positions = settings.positions
         self._position_index: int | None = settings.position_dimension_index
+        self._non_frame_names = tuple(d.name for d in settings.dimensions[:-2])
         self._non_frame_sizes = tuple(d.count for d in settings.dimensions[:-2])
         self._num_non_frame_dims = len(self._non_frame_sizes)
 
@@ -184,6 +185,44 @@ class FrameRouter:
         # Increment indices for next iteration
         self._increment_indices()
         return pos_idx, storage_idx
+
+    def linear_index(self, index: Mapping[str, int]) -> int:
+        """Return the acquisition-order frame number of the frame at `index`.
+
+        Parameters
+        ----------
+        index : Mapping[str, int]
+            Index of the frame along each non-frame dimension, keyed by dimension
+            name (including the position dimension, if any). A dimension of size 1
+            may be omitted.
+
+        Raises
+        ------
+        ValueError
+            If `index` names an unknown dimension, or omits one larger than 1.
+        IndexError
+            If an index is out of bounds for its dimension.
+        """
+        if unknown := set(index) - set(self._non_frame_names):
+            raise ValueError(
+                f"Unknown dimension(s) {sorted(unknown)} in index; expected "
+                f"{list(self._non_frame_names)}"
+            )
+        frame = 0
+        for name, size in zip(
+            self._non_frame_names, self._non_frame_sizes, strict=True
+        ):
+            if name in index:
+                i = int(index[name])
+            elif size == 1:
+                i = 0
+            else:
+                raise ValueError(f"Index is missing dimension {name!r}")
+            if i < 0 or (size is not None and i >= size):
+                raise IndexError(f"Index {i} is out of bounds for dimension {name!r}")
+            # only the first dimension may be unbounded, so it never scales another
+            frame = frame * size + i if size is not None else i
+        return frame
 
     def _increment_indices(self) -> None:
         """Increment dimension indices like nested loops (rightmost varies fastest).

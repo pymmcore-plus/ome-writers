@@ -25,7 +25,11 @@ from ome_writers._schema import (
     dims_from_standard_axes,
 )
 from ome_writers._stream import CoordUpdate, OMEStream, create_stream
-from ome_writers._useq import dims_from_useq, useq_to_acquisition_settings  # ty: ignore
+from ome_writers._useq import (  # ty: ignore
+    dims_from_useq,
+    useq_frame_index,
+    useq_to_acquisition_settings,
+)
 
 if TYPE_CHECKING:
     # MAY be used for type annotations
@@ -49,5 +53,6 @@ __all__ = [
     "create_stream",
     "dims_from_standard_axes",
     "dims_from_useq",
+    "useq_frame_index",
     "useq_to_acquisition_settings",
 ]
